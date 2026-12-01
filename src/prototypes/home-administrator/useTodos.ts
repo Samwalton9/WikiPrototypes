@@ -111,9 +111,12 @@ export function useTodos() {
   return { open, completed, add, update, setDone, remove, clearCompleted, moveOpen }
 }
 
+/** A part of a task's text: plain text, or a link to `page`. */
+export type TodoPart = { text: string } | { text: string; page: string; href: string }
+
 /** A task's text in parts: plain text, and `[[Page]]` / `[[Page|text]]` links. */
-export function todoParts(text: string): ({ text: string } | { text: string; href: string })[] {
-  const parts: ({ text: string } | { text: string; href: string })[] = []
+export function todoParts(text: string): TodoPart[] {
+  const parts: TodoPart[] = []
   const pattern = /\[\[([^[\]|]+)(?:\|([^[\]]+))?\]\]/g
   let last = 0
   for (const match of text.matchAll(pattern)) {
@@ -122,7 +125,11 @@ export function todoParts(text: string): ({ text: string } | { text: string; hre
     const path = encodeURIComponent(page.replace(/ /g, '_'))
       .replace(/%2F/g, '/')
       .replace(/%3A/g, ':')
-    parts.push({ text: (match[2] ?? page).trim(), href: `https://en.wikipedia.org/wiki/${path}` })
+    parts.push({
+      text: (match[2] ?? page).trim(),
+      page,
+      href: `https://en.wikipedia.org/wiki/${path}`,
+    })
     last = match.index + match[0].length
   }
   if (last < text.length) parts.push({ text: text.slice(last) })

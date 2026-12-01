@@ -45,6 +45,8 @@ interface Props {
   mobileWordmarkSrc?: string
   /** Forwarded to **`ChromeHeader`** (desktop tools only). */
   navTools?: ChromeNavTool[]
+  /** Forwarded to **`ChromeHeader`** — **`false`** drops Minerva's search button. */
+  minervaSearch?: boolean
   /** Forwarded to **`ChromeHeader`**. */
   prototypingSettings?: boolean
   /**
@@ -66,6 +68,7 @@ const props = withDefaults(defineProps<Props>(), {
   taglineSrc: undefined,
   mobileWordmarkSrc: undefined,
   navTools: undefined,
+  minervaSearch: true,
   prototypingSettings: true,
   savedPagesRoute: SAVED_PAGES_TEMPLATE_PATH,
 })
@@ -97,11 +100,15 @@ provide(PROTOWIKI_CHROME_THEME, effectiveTheme)
         :tagline-src="props.taglineSrc"
         :mobile-wordmark-src="props.mobileWordmarkSrc"
         :nav-tools="props.navTools"
+        :minerva-search="props.minervaSearch"
         :prototyping-settings="props.prototypingSettings"
         :saved-pages-route="props.savedPagesRoute"
       >
         <template v-if="$slots.menu" #menu>
           <slot name="menu" />
+        </template>
+        <template v-if="$slots['nav-start']" #nav-start>
+          <slot name="nav-start" />
         </template>
         <template v-if="$slots['user-menu']" #user-menu>
           <slot name="user-menu" />

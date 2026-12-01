@@ -258,6 +258,8 @@ function goToSavedPages(): void {
           </a>
         </slot>
         <slot v-if="!isLoggedOut" name="nav">
+          <!-- Extra tools before the default ones (e.g. a prototype's own Home link). -->
+          <slot name="nav-start" />
           <SettingsPopover v-if="navHas('appearance') && props.prototypingSettings">
             <template #default="{ toggle, open }">
               <CdxButton

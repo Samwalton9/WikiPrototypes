@@ -5,7 +5,7 @@
  * place (or move it with the arrow keys), a checkbox, and buttons to edit (in
  * place) and remove it. A ticked task goes to "Completed", folded away under
  * the list, newest first; unticking it brings it back. `[[Page]]` in a task
- * links to the page. Only shown to Administrator (see `index.vue`).
+ * links to the page, red when the page doesn't exist (as on the wiki). Only shown to Administrator (see `index.vue`).
  *
  * On the Home it shows the first five open tasks (and, unfolded, the five
  * latest completed ones), and always a way to the full list: on Vector a
@@ -13,7 +13,7 @@
  * (`[module]/index.vue`). As a `feed` (that page, or the dialog) it shows every
  * task.
  */
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { CdxButton, CdxCheckbox, CdxIcon, CdxTextInput } from '@wikimedia/codex'
 import {
@@ -29,8 +29,9 @@ import { preservedQueryFromLocationQuery } from '@/appearance/url-query'
 import { useSkin } from '@/composables/useSkin'
 
 import { HOME_PATH } from './homeRoutes'
+import { checkPagesExist, isMissingPage } from './pageExistence'
 import { useDragReorder } from './useDragReorder'
-import { todoParts, useTodos, type Todo } from './useTodos'
+import { todoParts, useTodos, type Todo, type TodoPart } from './useTodos'
 
 const props = defineProps<{
   /** The module's own page: every task. */
@@ -50,6 +51,24 @@ const shownOpen = computed(() => (props.feed ? open.value : open.value.slice(0, 
 const shownCompleted = computed(() =>
   props.feed ? completed.value : completed.value.slice(0, HOME_LIMIT),
 )
+
+/* Look up every linked page, so links to missing pages show red. */
+watch(
+  () => [...open.value, ...completed.value].flatMap((todo) => todoParts(todo.text)),
+  (parts) => checkPagesExist(parts.flatMap((part) => ('page' in part ? [part.page] : []))),
+  { immediate: true },
+)
+
+/** A link's attributes: a red link (to create the page) when the page doesn't exist, as on the wiki. */
+function linkAttrs(part: Extract<TodoPart, { page: string }>) {
+  if (!isMissingPage(part.page)) return { href: part.href }
+  const search = new URLSearchParams({ title: part.page, action: 'edit', redlink: '1' })
+  return {
+    href: `https://en.wikipedia.org/w/index.php?${search.toString()}`,
+    class: 'home-todo__link--new',
+    title: `${part.page} (page does not exist)`,
+  }
+}
 
 const route = useRoute()
 const fullListLocation = computed(() => ({
@@ -142,7 +161,7 @@ const { draggingId, handleListeners } = useDragReorder(list, () => shownOpen.val
           @update:model-value="setDone(todo.id, true)"
         >
           <template v-for="(part, partIndex) in todoParts(todo.text)" :key="partIndex">
-            <a v-if="'href' in part" :href="part.href" target="_blank">{{ part.text }}</a>
+            <a v-if="'href' in part" v-bind="linkAttrs(part)" target="_blank">{{ part.text }}</a>
             <template v-else>{{ part.text }}</template>
           </template>
         </CdxCheckbox>
@@ -189,7 +208,9 @@ const { draggingId, handleListeners } = useDragReorder(list, () => shownOpen.val
               @update:model-value="setDone(todo.id, false)"
             >
               <template v-for="(part, partIndex) in todoParts(todo.text)" :key="partIndex">
-                <a v-if="'href' in part" :href="part.href" target="_blank">{{ part.text }}</a>
+                <a v-if="'href' in part" v-bind="linkAttrs(part)" target="_blank">{{
+                  part.text
+                }}</a>
                 <template v-else>{{ part.text }}</template>
               </template>
             </CdxCheckbox>
@@ -301,6 +322,23 @@ const { draggingId, handleListeners } = useDragReorder(list, () => shownOpen.val
   min-width: 0;
   margin-bottom: 0;
   overflow-wrap: anywhere;
+}
+
+/* A red link, as on the wiki: the page doesn't exist. */
+.home-todo__link--new {
+  color: var(--color-link-red);
+}
+
+.home-todo__link--new:visited {
+  color: var(--color-link-red--visited);
+}
+
+.home-todo__link--new:hover {
+  color: var(--color-link-red--hover);
+}
+
+.home-todo__link--new:active {
+  color: var(--color-link-red--active);
 }
 
 .home-todo__edit {

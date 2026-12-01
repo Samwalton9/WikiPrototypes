@@ -39,6 +39,8 @@ interface Props {
   middle?: HeaderItem[]
   /** Minerva bar only — override default **`right`** item array. */
   right?: HeaderItem[]
+  /** Minerva bar only — when **`false`**, drop the default search button (search lives elsewhere). */
+  minervaSearch?: boolean
   /**
    * When true, default tool controls open prototyping settings; wordmarks link to the Main Page.
    */
@@ -58,6 +60,7 @@ const props = withDefaults(defineProps<Props>(), {
   left: undefined,
   middle: undefined,
   right: undefined,
+  minervaSearch: true,
   prototypingSettings: true,
   savedPagesRoute: undefined,
 })
@@ -158,22 +161,25 @@ const minervaMiddle = computed((): HeaderItem[] | undefined => {
 
 const minervaRight = computed((): HeaderItem[] | undefined => {
   if (props.right !== undefined) return props.right
+  const defaultRight = props.minervaSearch
+    ? MINERVA_DEFAULT_RIGHT
+    : MINERVA_DEFAULT_RIGHT.filter((item) => !(item.type === 'button' && item.icon === 'search'))
   // `#user-menu` replaces the default user button, keeping the rest of the bar.
   if (slots['user-menu']) {
-    return MINERVA_DEFAULT_RIGHT.map((item) =>
+    return defaultRight.map((item) =>
       item.type === 'button' && item.label === 'User menu'
         ? { type: 'component', component: slotBridgeComponent('user-menu') }
         : item,
     )
   }
   if (props.prototypingSettings) {
-    return MINERVA_DEFAULT_RIGHT.map((item) =>
+    return defaultRight.map((item) =>
       item.type === 'button' && item.label === 'User menu'
         ? { type: 'component', component: minervaUserSettingsComponent }
         : item,
     )
   }
-  return undefined
+  return props.minervaSearch ? undefined : defaultRight
 })
 </script>
 
@@ -199,6 +205,9 @@ const minervaRight = computed((): HeaderItem[] | undefined => {
     </template>
     <template v-if="slots.nav" #nav>
       <slot name="nav" />
+    </template>
+    <template v-if="slots['nav-start']" #nav-start>
+      <slot name="nav-start" />
     </template>
     <template v-if="slots['user-menu']" #user-menu>
       <slot name="user-menu" />
