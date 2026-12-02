@@ -36,6 +36,7 @@ import {
   MIN_COMMUNITY_THREAD_PARTICIPANTS,
   MIN_HELP_THREAD_PARTICIPANTS,
   NoContribsError,
+  PARTICIPATION_WINDOW_DAYS,
   type DiscussionSearch,
   type SourceKind,
 } from './findDiscussions'
@@ -97,6 +98,12 @@ const SOURCE_OPTIONS: {
     defaultHeadStartDays: 0,
   },
   { kind: 'help-page', label: 'Help pages', queryValue: 'help', defaultHeadStartDays: 0 },
+  {
+    kind: 'participated',
+    label: 'Participated, with new replies',
+    queryValue: 'participated',
+    defaultHeadStartDays: 7,
+  },
 ]
 
 const route = useRoute()
@@ -185,7 +192,12 @@ const usesInterests = computed(
 const usesEditedArticles = computed(() => selectedSourceKinds.value.includes('edited-article'))
 const usesSimilarArticles = computed(() => selectedSourceKinds.value.includes('similar-article'))
 const usesCommunityPages = computed(() => selectedSourceKinds.value.includes('community-page'))
-const needsUsername = computed(() => usesEditedArticles.value || usesSimilarArticles.value)
+const needsUsername = computed(
+  () =>
+    usesEditedArticles.value ||
+    usesSimilarArticles.value ||
+    selectedSourceKinds.value.includes('participated'),
+)
 const canSearch = computed(
   () =>
     !!langInput.value.trim() &&
@@ -274,7 +286,7 @@ async function runSearch(): Promise<void> {
     search.value = null
     errorMessage.value =
       error instanceof NoContribsError
-        ? `No article edits found for "${username}" on ${wikiHostFromLang(lang)}.`
+        ? `No edits found for "${username}" on ${wikiHostFromLang(lang)}.`
         : error instanceof TypeError
           ? `Couldn't reach ${wikiHostFromLang(lang)}.`
           : error instanceof Error
@@ -351,9 +363,13 @@ const summaryLines = computed<string[]>(() => {
     similarTalkPageCount,
     communityPages: foundCommunityPages,
     helpPages,
+    discussionContribCount,
+    participatedPageCount,
     pagesRead,
+    participatedPagesRead,
     complete,
     readLimitReached,
+    participatedReadLimitReached,
   } = search.value
   const usedInterests = searchedSourceKinds.value.includes('interest')
   const usedInterestSimilarArticles = searchedSourceKinds.value.includes('interest-similar-article')
@@ -361,6 +377,7 @@ const summaryLines = computed<string[]>(() => {
   const usedSimilarArticles = searchedSourceKinds.value.includes('similar-article')
   const usedCommunityPages = searchedSourceKinds.value.includes('community-page')
   const usedHelpPages = searchedSourceKinds.value.includes('help-page')
+  const usedParticipated = searchedSourceKinds.value.includes('participated')
   const lines: string[] = []
   if (usedInterests) {
     lines.push(`Interests: ${interestTalkPageCount} of ${foundInterests.length} have a talk page.`)
@@ -398,6 +415,14 @@ const summaryLines = computed<string[]>(() => {
       helpPages.length
         ? `Help pages: ${helpPages.join(', ')}, threads with ${MIN_HELP_THREAD_PARTICIPANTS}+ participants.`
         : 'Help pages: none found.',
+    )
+  }
+  if (usedParticipated) {
+    lines.push(
+      `Participated: ${participatedPageCount} pages with newer edits by others, in ` +
+        `${discussionContribCount} discussion edits from the last ${PARTICIPATION_WINDOW_DAYS} days. ` +
+        `${participatedPagesRead} read with all replies` +
+        (participatedReadLimitReached ? ' before the limit (some threads can be missing).' : '.'),
     )
   }
   lines.push(`At most ${MAX_THREADS_PER_PAGE} threads per page.`)
@@ -556,7 +581,7 @@ const summaryLines = computed<string[]>(() => {
         <CdxTable
           v-else
           class="discussions-explorer__table"
-          caption="Discussions from the chosen sources, ranked by latest comment plus head start, minus variety penalty"
+          caption="Active Discussions"
           :columns="tableColumns"
           :data="search.discussions"
           :show-vertical-borders="false"
@@ -674,6 +699,7 @@ const summaryLines = computed<string[]>(() => {
   --source-highlight-edited-similar: #e2f4f2;
   --source-highlight-community: #fff5d6;
   --source-highlight-help: #f8ecf6;
+  --source-highlight-participated: #ffe9e5;
 }
 
 [data-theme='dark'] .discussions-explorer__table {
@@ -683,6 +709,7 @@ const summaryLines = computed<string[]>(() => {
   --source-highlight-edited-similar: #19302d;
   --source-highlight-community: #36301a;
   --source-highlight-help: #36233a;
+  --source-highlight-participated: #3d2420;
 }
 
 .discussions-explorer__table :deep(tbody tr:has([data-source-kind='interest'])) {
@@ -707,6 +734,10 @@ const summaryLines = computed<string[]>(() => {
 
 .discussions-explorer__table :deep(tbody tr:has([data-source-kind='help-page'])) {
   --row-highlight: var(--source-highlight-help);
+}
+
+.discussions-explorer__table :deep(tbody tr:has([data-source-kind='participated'])) {
+  --row-highlight: var(--source-highlight-participated);
 }
 
 .discussions-explorer__table :deep(tbody tr td) {

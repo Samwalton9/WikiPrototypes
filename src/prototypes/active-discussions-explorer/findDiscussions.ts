@@ -1,8 +1,8 @@
 /**
  * Discussions for one user on one Wikipedia: threads on the talk pages of
  * their interests, of articles they edited, and of articles like their
- * interests or their most edited ones, on community discussion pages, and on the wiki's help pages,
- * from DiscussionTools. Threads rank by their latest comment plus the head start
+ * interests or their most edited ones, on community discussion pages, on the wiki's help pages,
+ * and threads the user commented in that have newer comments, from DiscussionTools. Threads rank by their latest comment plus the head start
  * of their source.
  */
 
@@ -39,6 +39,26 @@ export const MOST_EDITED_COUNT = 5
 /** Similar articles found for each interest or most edited article (CirrusSearch `morelike:`). */
 export const SIMILAR_PER_ARTICLE = 10
 
+/**
+ * Pages read with all replies, to find the user's comments, at most. These
+ * responses are much larger than heading-only ones (about 250 KB gzipped for a
+ * busy Village pump), so they get their own, smaller limit.
+ */
+const MAX_PARTICIPATED_PAGES_READ = 30
+/**
+ * Namespaces of discussions the user can have commented in: talk namespaces and
+ * the project namespace (Village pumps, noticeboards, deletion discussions).
+ * User talk notices that the user didn't reply to give no threads, because a
+ * thread needs a comment by the user.
+ */
+const DISCUSSION_NAMESPACES = [1, 3, 4, 5, 7, 11, 13, 15]
+/**
+ * Only pages the user edited in this many days count for the participated
+ * source. Older comments are mostly archived, so their pages cost a large read
+ * and give no threads.
+ */
+export const PARTICIPATION_WINDOW_DAYS = 90
+
 /** Retries for HTTP 429 and 5xx, and for API `ratelimited` and `maxlag` errors. */
 const MAX_RETRIES = 4
 const BACKOFF_START_MS = 500
@@ -59,7 +79,10 @@ export interface Discussion {
   page: string
   /** Why the thread is in the list. */
   sourceKind: SourceKind
-  /** The interest or edited article (e.g. `Cat`), or the community or help page (e.g. `Wikipedia:Teahouse`). */
+  /**
+   * The interest or edited article (e.g. `Cat`), or the community, help or
+   * participated page (e.g. `Wikipedia:Teahouse`).
+   */
   source: string
   href: string
   comments: number
@@ -103,12 +126,20 @@ export interface DiscussionSearch {
   communityPages: string[]
   /** The wiki's help pages, e.g. `Wikipedia:Teahouse`. */
   helpPages: string[]
+  /** Discussion edits read for the participated source. */
+  discussionContribCount: number
+  /** Distinct pages in those edits that someone else edited after the user. */
+  participatedPageCount: number
   /** Discussion pages (talk pages, community pages and help pages) read from DiscussionTools so far. */
   pagesRead: number
+  /** Of `pagesRead`, the pages read with all replies to find the user's comments. */
+  participatedPagesRead: number
   /** False while talk pages are still being read. `discussions` then holds only rows that can't change. */
   complete: boolean
   /** True when the search stopped at `MAX_PAGES_READ`, so older discussions can be missing. */
   readLimitReached: boolean
+  /** True when `MAX_PARTICIPATED_PAGES_READ` was reached, so participated threads can be missing. */
+  participatedReadLimitReached: boolean
 }
 
 /** What to search: the wiki, the user, the number of results, and the sources to use. */
@@ -133,7 +164,7 @@ export interface DiscussionQuery {
   varietyPenaltyDays: number
 }
 
-/** The username is not valid, or the user has no article edits. */
+/** The username is not valid, or the user has no edits for the chosen sources. */
 export class NoContribsError extends Error {}
 
 /** The wiki still refuses requests after all retries. */
@@ -145,6 +176,11 @@ interface ArticleRef {
   title: string
 }
 
+/** A contribution. `top` is true when the edit is the page's latest revision. */
+interface ContribRef extends ArticleRef {
+  top?: boolean
+}
+
 export type SourceKind =
   | 'interest'
   | 'edited-article'
@@ -152,10 +188,11 @@ export type SourceKind =
   | 'similar-article'
   | 'community-page'
   | 'help-page'
+  | 'participated'
 
 /**
  * A page that holds threads: the talk page of an interest, edited article or
- * similar article, or a community page or help page.
+ * similar article, a community page or help page, or a page the user commented on.
  */
 interface DiscussionPage {
   pageId: number
@@ -166,11 +203,31 @@ interface DiscussionPage {
   lastEdit: string
 }
 
-/** A discussion page with the head start of its source. */
-interface RankedDiscussionPage extends DiscussionPage {
+/** A source of a page's threads, with the source's head start. */
+interface PageSource {
+  sourceKind: SourceKind
+  source: string
   headStartDays: number
-  /** The latest revision plus the head start. No thread on the page can rank higher. */
-  maxRankTime: number
+}
+
+/**
+ * A discussion page to read. A page can have two sources: `participation` for
+ * threads the user commented in, and `source` for its other threads.
+ */
+interface RankedDiscussionPage {
+  pageId: number
+  title: string
+  /** The latest revision, in milliseconds since the epoch. No thread on the page can be newer. */
+  lastEditTime: number
+  source?: PageSource
+  participation?: PageSource
+}
+
+interface ApiComment {
+  type?: string
+  author?: string
+  timestamp?: string
+  replies?: ApiComment[]
 }
 
 interface ApiThread {
@@ -180,6 +237,8 @@ interface ApiThread {
   commentCount?: number
   authorCount?: number
   latestReplyTimestamp?: string | null
+  /** Comments and subsections. Absent with the `noreplies` flag. */
+  replies?: ApiComment[]
 }
 
 const responseCache = new Map<string, { storedAt: number; body: unknown }>()
@@ -250,14 +309,16 @@ function chunk<T>(list: readonly T[], size: number): T[][] {
   return chunks
 }
 
-/** The user's latest contributions to articles. */
+/** The user's latest contributions in these namespaces, newest first, and not older than `since`. */
 async function fetchContribs(
   host: string,
   username: string,
+  namespaces: readonly number[],
   signal: AbortSignal,
-): Promise<ArticleRef[]> {
+  since?: Date,
+): Promise<ContribRef[]> {
   const data = await apiGet<{
-    query?: { usercontribs?: ArticleRef[] }
+    query?: { usercontribs?: ContribRef[] }
     error?: { code: string; info: string }
   }>(
     host,
@@ -265,9 +326,11 @@ async function fetchContribs(
       action: 'query',
       list: 'usercontribs',
       ucuser: username,
-      ucnamespace: String(ARTICLE_NAMESPACE),
-      ucprop: 'ids|title',
+      ucnamespace: namespaces.join('|'),
+      ucprop: 'ids|title|flags',
       uclimit: String(CONTRIB_LIMIT),
+      // Contributions list newest first, so the end is the oldest timestamp.
+      ...(since ? { ucend: since.toISOString() } : {}),
     },
     signal,
   )
@@ -323,8 +386,24 @@ async function resolveTalkPages(
     }
   }
 
+  return fetchPagesByIds(host, [...articleByTalkId.keys()], signal, (page) => ({
+    sourceKind,
+    source: articleByTalkId.get(page.pageId) ?? page.title,
+  }))
+}
+
+/** The pages with these IDs and their latest revision. Pages without a revision are dropped. */
+async function fetchPagesByIds(
+  host: string,
+  pageIds: readonly number[],
+  signal: AbortSignal,
+  sourceOf: (page: {
+    pageId: number
+    title: string
+  }) => Pick<DiscussionPage, 'sourceKind' | 'source'>,
+): Promise<DiscussionPage[]> {
   const discussionPages: DiscussionPage[] = []
-  for (const ids of chunk([...articleByTalkId.keys()], PAGE_IDS_PER_QUERY)) {
+  for (const ids of chunk(pageIds, PAGE_IDS_PER_QUERY)) {
     const data = await apiGet<{
       query?: {
         pages?: { pageid: number; title: string; revisions?: { timestamp: string }[] }[]
@@ -342,16 +421,33 @@ async function resolveTalkPages(
     for (const page of data.query?.pages ?? []) {
       const lastEdit = page.revisions?.[0]?.timestamp
       if (!lastEdit) continue
-      discussionPages.push({
-        pageId: page.pageid,
-        title: page.title,
-        sourceKind,
-        source: articleByTalkId.get(page.pageid) ?? page.title,
-        lastEdit,
-      })
+      const pageRef = { pageId: page.pageid, title: page.title }
+      discussionPages.push({ ...pageRef, ...sourceOf(pageRef), lastEdit })
     }
   }
   return discussionPages
+}
+
+/**
+ * The discussion pages in `contribs` that someone else edited after the user.
+ * On the other pages, the user made the latest edit, so no thread there can
+ * have a comment newer than theirs.
+ */
+async function resolveParticipatedPages(
+  host: string,
+  contribs: ContribRef[],
+  signal: AbortSignal,
+): Promise<DiscussionPage[]> {
+  const pageIdsWithUserLastEdit = new Set(
+    contribs.filter((contrib) => contrib.top).map((contrib) => contrib.pageid),
+  )
+  const pageIds = [...new Set(contribs.map((contrib) => contrib.pageid))].filter(
+    (pageId) => !pageIdsWithUserLastEdit.has(pageId),
+  )
+  return fetchPagesByIds(host, pageIds, signal, (page) => ({
+    sourceKind: 'participated',
+    source: page.title,
+  }))
 }
 
 /** The articles with the most edits in `contribs`, most edits first. */
@@ -466,29 +562,56 @@ const MIN_THREAD_PARTICIPANTS: Partial<Record<SourceKind, number>> = {
   'help-page': MIN_HELP_THREAD_PARTICIPANTS,
 }
 
+/** The latest comment by `author` in a thread, its subsections and nested replies (ISO 8601). */
+function latestCommentBy(item: ApiComment, author: string): string | undefined {
+  let latest: string | undefined
+  for (const reply of item.replies ?? []) {
+    const ownTimestamp =
+      reply.type === 'comment' && reply.author === author ? reply.timestamp : undefined
+    for (const timestamp of [ownTimestamp, latestCommentBy(reply, author)]) {
+      // ISO 8601 timestamps in UTC sort as strings.
+      if (timestamp && (!latest || timestamp > latest)) latest = timestamp
+    }
+  }
+  return latest
+}
+
 /**
- * A page's threads: top-level sections with at least one comment. Community
- * and help page threads also need `MIN_THREAD_PARTICIPANTS` participants.
+ * A page's threads: top-level sections with at least one comment. When the page
+ * has a `participation` source, a thread where `participant` commented and
+ * someone commented after them is a participated thread. Other threads belong
+ * to the page's `source`, and community and help page threads also need
+ * `MIN_THREAD_PARTICIPANTS` participants.
  */
 async function fetchThreads(
   host: string,
   discussionPage: RankedDiscussionPage,
+  participant: string,
   signal: AbortSignal,
 ): Promise<Discussion[]> {
+  const { participation } = discussionPage
   const data = await apiGet<{ discussiontoolspageinfo?: { threaditemshtml?: ApiThread[] } }>(
     host,
     {
       action: 'discussiontoolspageinfo',
       page: discussionPage.title,
       prop: 'threaditemshtml',
-      threaditemsflags: 'noreplies|excludesignatures|activity',
+      // Comment authors are only in the replies, which make the response much larger.
+      threaditemsflags: participation
+        ? 'excludesignatures|activity'
+        : 'noreplies|excludesignatures|activity',
     },
     signal,
   )
   return (data.discussiontoolspageinfo?.threaditemshtml ?? []).flatMap((item) => {
     // Subsections (h3…) repeat their parent's activity, so only whole threads count.
     if (item.headingLevel !== 2 || !item.latestReplyTimestamp) return []
-    const minParticipants = MIN_THREAD_PARTICIPANTS[discussionPage.sourceKind] ?? 0
+    const latestReply = item.latestReplyTimestamp
+    const participantComment = participation ? latestCommentBy(item, participant) : undefined
+    const hasNewerComment = !!participantComment && latestReply > participantComment
+    const pageSource = hasNewerComment ? participation : discussionPage.source
+    if (!pageSource) return []
+    const minParticipants = MIN_THREAD_PARTICIPANTS[pageSource.sourceKind] ?? 0
     if ((item.authorCount ?? 0) < minParticipants) return []
     const title = new DOMParser()
       .parseFromString(item.html ?? '', 'text/html')
@@ -499,14 +622,14 @@ async function fetchThreads(
         key: `${discussionPage.pageId}:${item.id}`,
         title,
         page: discussionPage.title,
-        sourceKind: discussionPage.sourceKind,
-        source: discussionPage.source,
+        sourceKind: pageSource.sourceKind,
+        source: pageSource.source,
         href: `${pageUrl(host, discussionPage.title)}#${encodeURIComponent(item.id)}`,
         comments: item.commentCount ?? 0,
         participants: item.authorCount ?? 0,
-        latestReply: item.latestReplyTimestamp,
-        headStartDays: discussionPage.headStartDays,
-        rankTime: Date.parse(item.latestReplyTimestamp) + discussionPage.headStartDays * DAY_MS,
+        latestReply,
+        headStartDays: pageSource.headStartDays,
+        rankTime: Date.parse(latestReply) + pageSource.headStartDays * DAY_MS,
         varietyPenaltyDays: 0,
       },
     ]
@@ -518,12 +641,13 @@ const byRankTime = (a: Discussion, b: Discussion) => b.rankTime - a.rankTime
 /**
  * The `limit` highest ranked threads from the chosen sources: the talk pages of
  * the user's interests, of articles they edited, and of articles like their
- * interests or their most edited ones, and the community and help pages. A
- * thread's rank is its latest comment plus the head start of its source, minus
+ * interests or their most edited ones, the community and help pages, and the
+ * threads the user commented in that have newer comments. A thread's rank is
+ * its latest comment plus the head start of its source, minus
  * `varietyPenaltyDays` for each thread from that source already in the list.
  * Each page gives `MAX_THREADS_PER_PAGE` threads at most. No thread can rank
- * above its page's `maxRankTime`, so a page is read only when it can beat the
- * best thread read so far. `onProgress` receives the list after each page. Rows
+ * above its page's latest revision plus its largest head start, so a page is
+ * read only when it can beat the best thread read so far. `onProgress` receives the list after each page. Rows
  * in it are final, so the list can show before the search is complete.
  */
 export async function findDiscussions(
@@ -547,6 +671,14 @@ export async function findDiscussions(
   const useSimilarArticles = sourceKinds.includes('similar-article')
   const useCommunityPages = sourceKinds.includes('community-page')
   const useHelpPages = sourceKinds.includes('help-page')
+  const useParticipated = sourceKinds.includes('participated')
+  const username = normalizeWikiUsername(rawUsername)
+  // DiscussionTools gives comment authors with spaces, not underscores.
+  const participant = username.replace(/_/g, ' ')
+  // With other sources on, the list can still show something.
+  const onlyUserSources = sourceKinds.every(
+    (kind) => kind === 'edited-article' || kind === 'similar-article' || kind === 'participated',
+  )
 
   const interestTitles = interests.slice(0, MAX_INTERESTS).filter((title) => title.trim())
   const interestArticles =
@@ -565,21 +697,17 @@ export async function findDiscussions(
     ? await resolveTalkPages(host, interestSimilarArticles, 'interest-similar-article', signal)
     : []
 
+  if (useEditedArticles || useSimilarArticles || useParticipated) {
+    // `ucuser` takes a list of users separated by `|`.
+    if (!username || username.includes('|')) throw new NoContribsError()
+  }
   let contribs: ArticleRef[] = []
   let talkPages: DiscussionPage[] = []
   let topArticles: ArticleRef[] = []
   let similarArticles: ArticleRef[] = []
   let similarTalkPages: DiscussionPage[] = []
   if (useEditedArticles || useSimilarArticles) {
-    const username = normalizeWikiUsername(rawUsername)
-    // `ucuser` takes a list of users separated by `|`.
-    if (!username || username.includes('|')) throw new NoContribsError()
-    contribs = await fetchContribs(host, username, signal)
-    // With other sources on, the list can still show something.
-    const onlyUserSources = sourceKinds.every(
-      (kind) => kind === 'edited-article' || kind === 'similar-article',
-    )
-    if (!contribs.length && onlyUserSources) throw new NoContribsError()
+    contribs = await fetchContribs(host, username, [ARTICLE_NAMESPACE], signal)
   }
   if (useEditedArticles && contribs.length) {
     talkPages = await resolveTalkPages(host, contribs, 'edited-article', signal)
@@ -591,6 +719,21 @@ export async function findDiscussions(
       ? await resolveTalkPages(host, similarArticles, 'similar-article', signal)
       : []
   }
+  const discussionContribs = useParticipated
+    ? await fetchContribs(
+        host,
+        username,
+        DISCUSSION_NAMESPACES,
+        signal,
+        new Date(Date.now() - PARTICIPATION_WINDOW_DAYS * DAY_MS),
+      )
+    : []
+  if (!contribs.length && !discussionContribs.length && onlyUserSources) {
+    throw new NoContribsError()
+  }
+  const participatedPages = discussionContribs.length
+    ? await resolveParticipatedPages(host, discussionContribs, signal)
+    : []
   const communityTitles = communityPages
     .slice(0, MAX_COMMUNITY_PAGES)
     .filter((title) => title.trim())
@@ -607,7 +750,14 @@ export async function findDiscussions(
     : []
   // A page in two sources is read once, for the source with the larger head start. On a
   // tie, the first of: interest, edited, like interests, like edited, community, help.
+  // The participated source is kept beside that source, because it only takes the
+  // threads that the user commented in.
   const pagesById = new Map<number, RankedDiscussionPage>()
+  const pageSourceOf = (page: DiscussionPage): PageSource => ({
+    sourceKind: page.sourceKind,
+    source: page.source,
+    headStartDays: headStartDays[page.sourceKind] ?? 0,
+  })
   for (const page of [
     ...interestTalkPages,
     ...talkPages,
@@ -616,14 +766,28 @@ export async function findDiscussions(
     ...communityDiscussionPages,
     ...helpPages,
   ]) {
-    const pageHeadStartDays = headStartDays[page.sourceKind] ?? 0
+    const pageSource = pageSourceOf(page)
     const knownPage = pagesById.get(page.pageId)
-    if (knownPage && knownPage.headStartDays >= pageHeadStartDays) continue
+    if (knownPage?.source && knownPage.source.headStartDays >= pageSource.headStartDays) continue
     pagesById.set(page.pageId, {
-      ...page,
-      headStartDays: pageHeadStartDays,
-      maxRankTime: Date.parse(page.lastEdit) + pageHeadStartDays * DAY_MS,
+      pageId: page.pageId,
+      title: page.title,
+      lastEditTime: Date.parse(page.lastEdit),
+      source: pageSource,
     })
+  }
+  for (const page of participatedPages) {
+    const knownPage = pagesById.get(page.pageId)
+    const participation = pageSourceOf(page)
+    if (knownPage) knownPage.participation = participation
+    else {
+      pagesById.set(page.pageId, {
+        pageId: page.pageId,
+        title: page.title,
+        lastEditTime: Date.parse(page.lastEdit),
+        participation,
+      })
+    }
   }
   const unreadPages = [...pagesById.values()]
 
@@ -636,11 +800,27 @@ export async function findDiscussions(
   const discussions: Discussion[] = []
   const pickCounts = new Map<SourceKind, number>()
   let pagesRead = 0
+  let participatedPagesRead = 0
   let readLimitReached = false
+  let participatedReadLimitReached = false
 
   /** The variety penalty that the next thread from this source gets, in days. */
   const nextPenaltyDays = (sourceKind: SourceKind) =>
     (pickCounts.get(sourceKind) ?? 0) * penaltyDaysPerPick
+
+  /**
+   * The highest score a thread on an unread page can have: the latest revision
+   * plus the best head start, after the variety penalty, of the page's sources.
+   */
+  const unreadPageScore = (page: RankedDiscussionPage) =>
+    Math.max(
+      ...[page.source, page.participation].map((pageSource) =>
+        pageSource
+          ? page.lastEditTime +
+            (pageSource.headStartDays - nextPenaltyDays(pageSource.sourceKind)) * DAY_MS
+          : -Infinity,
+      ),
+    )
 
   function progress(complete: boolean): DiscussionSearch {
     return {
@@ -657,15 +837,19 @@ export async function findDiscussions(
       similarTalkPageCount: similarTalkPages.length,
       communityPages: communityDiscussionPages.map((page) => page.title),
       helpPages: helpPages.map((page) => page.title),
+      discussionContribCount: discussionContribs.length,
+      participatedPageCount: participatedPages.length,
       pagesRead,
+      participatedPagesRead,
       complete,
       readLimitReached,
+      participatedReadLimitReached,
     }
   }
 
   onProgress?.(progress(false))
   // Fill the list one thread at a time. The penalty only grows, so an unread page
-  // can't give a thread above its `maxRankTime` minus its source's current penalty.
+  // can't give a thread above its `unreadPageScore`.
   // When no unread page can beat the best candidate, that candidate is final.
   while (discussions.length < limit) {
     let bestCandidateIndex = -1
@@ -680,7 +864,7 @@ export async function findDiscussions(
     let bestPageIndex = -1
     let bestPageScore = -Infinity
     unreadPages.forEach((page, index) => {
-      const score = page.maxRankTime - nextPenaltyDays(page.sourceKind) * DAY_MS
+      const score = unreadPageScore(page)
       if (score > bestPageScore) {
         bestPageIndex = index
         bestPageScore = score
@@ -694,13 +878,24 @@ export async function findDiscussions(
         unreadPages.length = 0
         continue
       }
+      const bestPage = unreadPages[bestPageIndex]
+      if (bestPage.participation && participatedPagesRead >= MAX_PARTICIPATED_PAGES_READ) {
+        // Read the page for its other source only, or not at all.
+        participatedReadLimitReached = true
+        bestPage.participation = undefined
+        if (!bestPage.source) unreadPages.splice(bestPageIndex, 1)
+        continue
+      }
       const [discussionPage] = unreadPages.splice(bestPageIndex, 1)
-      const threads = await fetchThreads(host, discussionPage, signal).catch((error: unknown) => {
-        // One page that can't be read only shortens the list. Rate limits stop the search.
-        if (signal.aborted || error instanceof RateLimitedError) throw error
-        return []
-      })
+      const threads = await fetchThreads(host, discussionPage, participant, signal).catch(
+        (error: unknown) => {
+          // One page that can't be read only shortens the list. Rate limits stop the search.
+          if (signal.aborted || error instanceof RateLimitedError) throw error
+          return []
+        },
+      )
       pagesRead++
+      if (discussionPage.participation) participatedPagesRead++
       candidates.push(...threads.sort(byRankTime).slice(0, MAX_THREADS_PER_PAGE))
       onProgress?.(progress(false))
       continue
