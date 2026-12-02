@@ -17,6 +17,7 @@ import {
   CdxTable,
   CdxTextInput,
   CdxToggleButtonGroup,
+  CdxToggleSwitch,
 } from '@wikimedia/codex'
 
 import ChromeWrapper from '@/components/chrome/ChromeWrapper.vue'
@@ -42,7 +43,7 @@ import {
 const RESULT_LIMITS = [20, 50, 100]
 const DEFAULT_RESULT_LIMIT = RESULT_LIMITS[0]
 /** Days taken off a thread's rank for each thread from its source already in the list. */
-const DEFAULT_VARIETY_PENALTY_DAYS = 0.5
+const DEFAULT_VARIETY_PENALTY_DAYS = 3
 const DEFAULT_USERNAME = 'Samwalton9'
 const DEFAULT_LANG = 'en'
 const DEFAULT_INTERESTS = ['Wet wipe', 'Little penguin', 'Confidence interval']
@@ -103,10 +104,10 @@ const router = useRouter()
 
 type ResultsView = 'table' | 'cards'
 const VIEW_BUTTONS: { value: ResultsView; label: string }[] = [
-  { value: 'table', label: 'Table' },
   { value: 'cards', label: 'Cards' },
+  { value: 'table', label: 'Table' },
 ]
-const resultsView = ref<ResultsView>(route.query.view === 'cards' ? 'cards' : 'table')
+const resultsView = ref<ResultsView>(route.query.view === 'table' ? 'table' : 'cards')
 
 /** Show the results as a table or as cards. The search doesn't run again. */
 function setResultsView(view: ResultsView): void {
@@ -135,6 +136,8 @@ const communityPages = ref(
   queryTitles(route.query.community, DEFAULT_COMMUNITY_PAGES, MAX_COMMUNITY_PAGES),
 )
 const resultLimit = ref(RESULT_LIMITS.includes(queryLimit) ? queryLimit : DEFAULT_RESULT_LIMIT)
+/** When this is off, the search ignores the head starts and the variety penalty. */
+const rankAdjustmentsEnabled = ref(route.query.adjust !== '0')
 const varietyPenaltyInput = ref(
   queryString(route.query.variety) || String(DEFAULT_VARIETY_PENALTY_DAYS),
 )
@@ -208,9 +211,17 @@ async function runSearch(): Promise<void> {
   const sourceKinds = [...selectedSourceKinds.value]
   const interestTitles = [...interests.value]
   const communityTitles = [...communityPages.value]
-  const headStartDays = headStartDaysFromInputs()
+  const adjustsRanks = rankAdjustmentsEnabled.value
+  const typedHeadStartDays = headStartDaysFromInputs()
+  const headStartDays = adjustsRanks
+    ? typedHeadStartDays
+    : (Object.fromEntries(SOURCE_OPTIONS.map((option) => [option.kind, 0])) as Record<
+        SourceKind,
+        number
+      >)
   // A penalty below 0 would favour one source, so it counts as no penalty.
-  const varietyPenaltyDays = Math.max(0, Number(varietyPenaltyInput.value) || 0)
+  const typedVarietyPenaltyDays = Math.max(0, Number(varietyPenaltyInput.value) || 0)
+  const varietyPenaltyDays = adjustsRanks ? typedVarietyPenaltyDays : 0
   if (!canSearch.value) return
 
   abortController?.abort()
@@ -229,9 +240,10 @@ async function runSearch(): Promise<void> {
         .map((option) => option.queryValue)
         .join(','),
       headstart: SOURCE_OPTIONS.map(
-        (option) => `${option.queryValue}:${headStartDays[option.kind]}`,
+        (option) => `${option.queryValue}:${typedHeadStartDays[option.kind]}`,
       ).join(','),
-      variety: String(varietyPenaltyDays),
+      variety: String(typedVarietyPenaltyDays),
+      adjust: adjustsRanks ? undefined : '0',
     },
   })
   searchedLang.value = lang
@@ -280,7 +292,8 @@ onMounted(() => {
     route.query.interests !== undefined ||
     route.query.community !== undefined ||
     route.query.headstart !== undefined ||
-    route.query.variety !== undefined
+    route.query.variety !== undefined ||
+    route.query.adjust !== undefined
   ) {
     void runSearch()
   }
@@ -439,6 +452,15 @@ const summaryLines = computed<string[]>(() => {
             :disabled="!usesCommunityPages"
           />
         </CdxField>
+        <div class="discussions-explorer__adjustments">
+          <CdxToggleSwitch v-model="rankAdjustmentsEnabled">
+            Rank adjustments
+            <template #description>
+              Without adjustments, threads rank by their latest comment only. Turn this on to add
+              the head starts and the variety penalty.
+            </template>
+          </CdxToggleSwitch>
+        </div>
         <CdxField is-fieldset class="discussions-explorer__sources">
           <template #label> Sources </template>
           <template #description>
@@ -457,13 +479,13 @@ const summaryLines = computed<string[]>(() => {
               class="discussions-explorer__head-start"
               input-type="number"
               step="any"
-              :disabled="!selectedSourceKinds.includes(option.kind)"
+              :disabled="!rankAdjustmentsEnabled || !selectedSourceKinds.includes(option.kind)"
               :aria-label="`${option.label} head start in days`"
             />
             <span class="discussions-explorer__head-start-unit">days</span>
           </div>
         </CdxField>
-        <CdxField class="discussions-explorer__variety">
+        <CdxField class="discussions-explorer__variety" :disabled="!rankAdjustmentsEnabled">
           <template #label> Variety penalty </template>
           <template #description>
             Days taken off a thread's rank for each thread from its source already in the list
@@ -475,6 +497,7 @@ const summaryLines = computed<string[]>(() => {
               input-type="number"
               step="any"
               min="0"
+              :disabled="!rankAdjustmentsEnabled"
             />
             <span class="discussions-explorer__head-start-unit">days</span>
           </div>
@@ -591,6 +614,7 @@ const summaryLines = computed<string[]>(() => {
 
 .discussions-explorer__interests,
 .discussions-explorer__community,
+.discussions-explorer__adjustments,
 .discussions-explorer__sources,
 .discussions-explorer__variety,
 .discussions-explorer__actions {
